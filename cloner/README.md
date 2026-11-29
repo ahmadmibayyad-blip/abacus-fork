@@ -34,6 +34,10 @@ The fourth mode makes an original ad with all-new footage of your product. Nothi
    - animates each frame with a Higgsfield video model,
    - cuts the shots to the voiceover and adds captions and an end card.
 
+### Cloning with new footage (default)
+
+On **From Ad Library** and **Upload ads**, "How to clone" is set to **New footage**. The competitor's ad is then only the reference: Cloner runs the prompt system below for every ad and produces a brand-new video or image. Their footage is not reused, so nothing is blurred or covered, and the only text is the captions Cloner adds. Add 1-4 of your own product photos for the best result; without them Cloner learns what the product looks like from frames of the ad. Output files are named `ad_...`. The older **Translate the original video** method (files named `clone_...`) reuses their footage and has to cover their captions.
+
 ### The ad clone prompt system
 
 Generate new ad follows a fixed two-step system:

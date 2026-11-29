@@ -117,6 +117,50 @@ def create_job(body: JobIn) -> dict:
     return jobs.create_from_library(opts)
 
 
+@app.post("/api/jobs/regen")
+async def create_regen_job(urls: str = Form("[]"), count: int = Form(3), ads: List[UploadFile] = File([]),
+                           photos: List[UploadFile] = File([]), product: str = Form(""), language: str = Form("Danish"),
+                           brand: str = Form(""), offer: str = Form(""), safe_claims: bool = Form(True),
+                           voice_id: str = Form(""), model_id: str = Form(""), caption_style: str = Form("bold_upper"),
+                           audience: str = Form(""), video_model: str = Form("")) -> dict:
+    """Clone with new footage: each competitor ad is only the reference for a newly generated ad."""
+    if language not in jobs.LANGUAGES:
+        raise HTTPException(400, "Unsupported language.")
+    if not 1 <= count <= 10:
+        raise HTTPException(400, "Number of ads must be between 1 and 10.")
+    try:
+        links = [str(u).strip() for u in json.loads(urls) if str(u).strip()]
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, "Bad list of links.") from e
+    ad_files = [(f.filename or "ad", await f.read()) for f in ads[:10] if f.filename]
+    if not links and not ad_files:
+        raise HTTPException(400, "Add an Ad Library link or upload an ad.")
+    if len(links) > 10:
+        raise HTTPException(400, "Add between 1 and 10 Ad Library links.")
+    need = ["ANTHROPIC_API_KEY", "ELEVENLABS_API_KEY"]
+    if links and not ad_files:
+        try:
+            sources.classify(links)
+        except sources.SourceError as e:
+            raise HTTPException(400, str(e)) from e
+        need.insert(0, "APIFY_TOKEN")
+    missing = [k for k in need if not config.get(k)] + gen.missing_keys()
+    if missing:
+        raise HTTPException(400, "Missing keys: " + ", ".join(missing) + " (Settings tab).")
+    if video_model and video_model not in ("hailuo", "kling", "grok", "custom"):
+        raise HTTPException(400, "Unknown video model.")
+    try:
+        gen.video_spec(video_model or None)
+    except gen.GenError as e:
+        raise HTTPException(400, str(e)) from e
+    opts = {"url": links[0] if links else "", "urls": links, "count": count, "language": language, "brand": brand,
+            "offer": offer, "safe_claims": safe_claims, "voice_id": voice_id, "model_id": model_id,
+            "product": product.strip(), "script": "", "audience": audience.strip(), "platform": "", "ref_url": "",
+            "format": "auto", "video_model": video_model,
+            "caption_style": caption_style if caption_style in ("bold_upper", "clean", "none") else "bold_upper"}
+    return jobs.create_regen(opts, [(f.filename or "photo.jpg", await f.read()) for f in photos[:4] if f.filename], ad_files)
+
+
 @app.post("/api/jobs/upload")
 async def create_upload_job(files: List[UploadFile] = File(...), language: str = Form("Danish"),
                             brand: str = Form(""), offer: str = Form(""), safe_claims: bool = Form(True),

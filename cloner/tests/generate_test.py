@@ -137,8 +137,10 @@ def fake_video(prompt, image_url, need, dest, choice=None, on_wait=None):
 
 def fake_brief(ref_images, ref_is_video, transcript, src_copy, product, audience, platform, photos, want, opts):
     seen["brief"].append({"n_ref": len(ref_images), "video": ref_is_video, "audience": audience, "platform": platform, "want": want})
+    seen["brief_photos"] = [Path(x).name for x in photos]
+    seen["brief_product"] = product
     medium = want if want in ("video", "image") else ("video" if (ref_is_video or not ref_images) else "image")
-    return ai.Brief(medium=medium, aspect_ratio="9:16" if medium == "video" else "1:1", visual_style="UGC phone footage",
+    return ai.Brief(medium=medium, product=product if product and "(" not in product else "shaping leggings", aspect_ratio="9:16" if medium == "video" else "1:1", visual_style="UGC phone footage",
                     lighting="daylight", hook_mechanism="surprise", angle="pain point", structure=["hook", "problem", "demo", "CTA"],
                     visual_language="handheld", target_viewer="women 25-45", creator="a woman in her 30s, grey hoodie",
                     setting="a bright bedroom", style_line="STYLE: phone-filmed, natural light.", layout="product centre",
@@ -265,5 +267,33 @@ a = wait(job4["id"])["ads"][0]
 print("video reference + Kling:", a["status"], a.get("error"), a.get("video_model"))
 ok &= a["status"] == "done" and a["kind"] == "video" and a.get("video_model") == "Kling 3.0"
 ok &= seen["brief"][-1]["video"] and seen["brief"][-1]["n_ref"] >= 3 and all(c == "kling" for c, _ in seen["video"])
+
+# clone with new footage: uploaded competitor ads are only references; no product photos given
+seen["video"].clear()
+n_brief = len(seen["brief"])
+ro = dict(opts, count=2, product="", platform="")
+job5 = jobs.create_regen(dict(ro), [], [("their_ad.mp4", ref_mp4.read_bytes()), ("their_image.jpg", jpg("maroon"))])
+j5 = wait(job5["id"])
+for a in j5["ads"]:
+    print("regen:", a["status"], a.get("error"), a["kind"], a.get("output"))
+v, im = j5["ads"]
+ok &= v["status"] == "done" and v["kind"] == "video" and "clone_" not in v["output"] and len(v["shots"]) == 4
+ok &= im["status"] == "done" and im["kind"] == "image" and im["output"].endswith(".jpg")
+ok &= len(seen["brief"]) == n_brief + 2 and bool(v.get("brief")) and bool(im.get("brief")) and not j5.get("brief")
+ok &= "frames of the reference" in seen["brief_product"] and seen["brief_photos"] == ["photo_01.jpg"]
+ok &= len(list((JOBS_DIR / j5["id"] / "ad1" / "refphotos").glob("photo_*"))) == 2
+ok &= "like the reference" in seen["brief"][n_brief]["platform"]
+
+# the same from Ad Library links, with the seller's own photos
+from cloner import sources  # noqa: E402
+sources.fetch_single_ads = lambda ids, raw_path=None: {i: {"ad_id": i, "kind": "video", "media_url": "https://x/v.mp4",
+    "page_name": "Them", "library_url": "", "copy": {"primary_text": "p", "headline": "h", "description": "", "cta": ""}} for i in ids}
+sources.download = lambda url, dest: (Path(dest).write_bytes(ref_mp4.read_bytes()), Path(dest))[1]
+job6 = jobs.create_regen(dict(ro, urls=["https://www.facebook.com/ads/library/?id=1139014535679515"], count=1),
+                         [("mine.jpg", jpg("teal"))], [])
+a = wait(job6["id"])["ads"][0]
+print("regen from link:", a["status"], a.get("error"), a.get("output"))
+ok &= a["status"] == "done" and a["mode"] == "generate" and "clone_" not in a["output"] and seen["brief_photos"] == ["photo_01.jpg"]
+ok &= "frames of the reference" not in seen["brief_product"]
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

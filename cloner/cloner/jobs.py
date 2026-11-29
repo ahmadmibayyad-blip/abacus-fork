@@ -113,6 +113,67 @@ def create_from_uploads(opts: dict, files: list[tuple[str, bytes]]) -> dict:
     return load(job["id"])
 
 
+def create_regen(opts: dict, photos: list[tuple[str, bytes]], ad_files: list[tuple[str, bytes]]) -> dict:
+    """Clone ads the clean way: every competitor ad (Ad Library links or uploaded files) is only the
+    REFERENCE for a brand-new ad made with the prompt system. No original footage is reused, so nothing
+    has to be blurred or covered."""
+    opts.update(mode="generate", regen=True)
+    job = _new(opts)
+    root = job_dir(job["id"])
+    pd = root / "product"
+    pd.mkdir(parents=True)
+    n = 0
+    for name, data in photos:
+        ext = Path(name).suffix.lower()
+        if ext in IMAGE_EXT and n < 4:
+            n += 1
+            (pd / f"photo_{n:02d}{ext}").write_bytes(data)
+    if not ad_files:
+        _q.put(("library", job["id"]))
+        return job
+    ads = []
+    for i, (name, data) in enumerate(ad_files):
+        ext = Path(name).suffix.lower() or ".bin"
+        d = root / f"ad{i + 1}"
+        d.mkdir()
+        (d / f"source{ext}").write_bytes(data)
+        rec = _ad_record(i, {"ad_id": name, "kind": "video" if ext in builder.VIDEO_EXT else "image", "media_url": None,
+                             "page_name": "", "library_url": "",
+                             "copy": {"primary_text": "", "headline": "", "description": "", "cta": ""}},
+                         source=f"ad{i + 1}/source{ext}")
+        rec.update(mode="generate", shots=[], scripts=[])
+        if ext not in builder.VIDEO_EXT and ext not in IMAGE_EXT:
+            rec.update(status="error", error="Not a video or image file.")
+        ads.append(rec)
+    update(job["id"], lambda j: j.update(ads=ads))
+    _q.put(("process", job["id"]))
+    return load(job["id"])
+
+
+def _photos(job_id: str, i: int) -> list[Path]:
+    """The seller's product photos; without any, frames taken from this ad's reference."""
+    root = job_dir(job_id)
+    return sorted((root / "product").glob("photo_*")) or sorted((root / f"ad{i + 1}" / "refphotos").glob("photo_*"))
+
+
+def _photo_urls(job_id: str, i: int, photos: list[Path]) -> list[str]:
+    own = not sorted((job_dir(job_id) / "product").glob("photo_*"))      # per-ad reference frames
+    j = load(job_id)
+    cached = j["ads"][i].get("product_urls") if own else j.get("product_urls")
+    if cached:
+        return cached
+    urls = [gen.hf_upload(x) for x in photos]
+    if own:
+        set_ad(job_id, i, product_urls=urls)
+    else:
+        update(job_id, lambda jj: jj.update(product_urls=urls))
+    return urls
+
+
+def _product(opts: dict, brief: dict) -> str:
+    return (opts.get("product") or "").strip() or brief.get("product", "")
+
+
 def create_build(opts: dict, files: list[tuple[str, bytes]]) -> dict:
     """One ad built from the user's own product videos."""
     opts["mode"] = "build"
@@ -269,6 +330,9 @@ def _run_library(job_id: str) -> None:
     ads, errors = ads[:MAX_ADS], errors[:MAX_ADS]
 
     records = [_ad_record(i, a) for i, a in enumerate(ads)]
+    if inp.get("regen"):
+        for r in records:
+            r.update(mode="generate", shots=[], scripts=[])
     for r, err in zip(records, errors):
         if err:
             r.update(status="error", error=err, step="Failed")
@@ -498,15 +562,23 @@ def _build(job_id: str, i: int, fresh: bool) -> None:
 
 
 def _ensure_brief(job_id: str, i: int) -> dict:
-    """Step 1: analyse the reference ad (link or upload, if any) and rebuild its structure as a new brief."""
+    """Step 1: analyse the reference ad and rebuild its structure as a new brief. When the ad itself is
+    the reference (clone with new footage) the brief belongs to that ad, otherwise to the whole job."""
     job = load(job_id)
-    if job.get("brief"):
+    a, opts, root = job["ads"][i], job["input"], job_dir(job_id)
+    per_ad = bool(a.get("source"))
+    if per_ad and a.get("brief"):
+        return a["brief"]
+    if not per_ad and job.get("brief"):
         return job["brief"]
-    opts, root = job["input"], job_dir(job_id)
-    rd = root / "reference"
-    rd.mkdir(exist_ok=True)
     src_copy = {"primary_text": "", "headline": "", "description": ""}
-    ref = next(iter(sorted(rd.glob("source.*"))), None)
+    if per_ad:
+        rd, ref = root / f"ad{i + 1}" / "reference", root / a["source"]
+        src_copy = a.get("src_copy") or src_copy
+    else:
+        rd = root / "reference"
+        ref = next(iter(sorted(rd.glob("source.*"))), None)
+    rd.mkdir(parents=True, exist_ok=True)
     if not ref and opts.get("ref_url"):
         set_ad(job_id, i, step="Fetching the reference ad", progress=2)
         link = sources.classify([opts["ref_url"]])[0]
@@ -519,13 +591,15 @@ def _ensure_brief(job_id: str, i: int) -> dict:
             raise sources.SourceError("The reference ad was not found or has no image or video.")
         src_copy = ad["copy"]
         ref = sources.download(ad["media_url"], rd / ("source.mp4" if ad["kind"] == "video" else "source.jpg"))
-    images, is_video, transcript = [], False, ""
+    images, is_video, transcript, platform = [], False, "", opts.get("platform", "")
     if ref:
         set_ad(job_id, i, step="Claude is analysing the reference ad", progress=3)
         if ref.suffix.lower() in builder.VIDEO_EXT:
             is_video = True
             info = media.probe(ref)
             images = media.sample_frames(ref, rd / "frames", n=6)
+            if not platform:
+                platform = f"Reels/TikTok, about {min(max(info['duration'], 8), 30):.0f} seconds (like the reference)"
             if info["has_audio"]:
                 try:
                     transcript = voice.transcribe(media.extract_audio(ref, rd / "audio.wav"))["text"]
@@ -537,13 +611,26 @@ def _ensure_brief(job_id: str, i: int) -> dict:
             im.thumbnail((1092, 1092))
             im.save(small, quality=90)
             images = [small]
-    photos = sorted((root / "product").glob("photo_*"))
-    brief = ai.extract_brief(images, is_video, transcript, src_copy, opts.get("product", ""), opts.get("audience", ""),
-                             opts.get("platform", ""), photos, opts.get("format") or "auto", opts).model_dump()
+    product = opts.get("product", "")
+    if per_ad and images and not sorted((root / "product").glob("photo_*")):
+        # no product photos were given: frames of the reference show the model what the product looks like
+        rp = root / f"ad{i + 1}" / "refphotos"
+        rp.mkdir(exist_ok=True)
+        for n, src in enumerate(images[1:5:2] if len(images) > 2 else images[:1]):
+            Image.open(src).convert("RGB").save(rp / f"photo_{n + 1:02d}.jpg", quality=92)
+        product = (product + " " if product else "") + ("(No separate product photos were supplied: the product photos "
+                   "below are frames of the reference ad. Use them only to learn what the product looks like; ignore "
+                   "any text, people and scenes in them.)")
+    photos = _photos(job_id, i)
+    brief = ai.extract_brief(images, is_video, transcript, src_copy, product, opts.get("audience", ""),
+                             platform, photos, opts.get("format") or "auto", opts).model_dump()
     if opts.get("format") in ("video", "image"):
         brief["medium"] = opts["format"]
     brief["had_reference"] = bool(ref)
-    update(job_id, lambda j: j.update(brief=brief))
+    if per_ad:
+        set_ad(job_id, i, brief=brief)
+    else:
+        update(job_id, lambda j: j.update(brief=brief))
     return brief
 
 
@@ -555,11 +642,11 @@ def _generate_image(job_id: str, i: int, fresh: bool, brief: dict) -> None:
     root = job_dir(job_id)
     d = root / f"ad{i + 1}"
     d.mkdir(exist_ok=True)
-    photos = sorted((root / "product").glob("photo_*"))
+    photos = _photos(job_id, i)
     set_ad(job_id, i, status="running", kind="image", progress=10)
     if fresh or a.get("new_script") or not a.get("plan"):
         set_ad(job_id, i, step="Claude is writing the image ad", progress=15)
-        plan = ai.plan_image_ad(brief, opts.get("product", ""), photos, opts).model_dump()
+        plan = ai.plan_image_ad(brief, _product(opts, brief), photos, opts).model_dump()
         plan["text_position"] = brief.get("text_position", "top")
         set_ad(job_id, i, plan=plan, ad_copy=plan["ad_copy"], changes=plan["changes"], new_script=False,
                base_image=None, progress=30)
@@ -577,8 +664,7 @@ def _generate_image(job_id: str, i: int, fresh: bool, brief: dict) -> None:
         set_ad(job_id, i, step="Generating the image (no text in it)", progress=45)
         ref_urls = []
         if config.get("IMAGE_PROVIDER") != "gemini":
-            ref_urls = load(job_id).get("product_urls") or [gen.hf_upload(p) for p in photos]
-            update(job_id, lambda j: j.update(product_urls=ref_urls))
+            ref_urls = _photo_urls(job_id, i, photos)
         base = gen.image(plan["image_prompt"], photos, ref_urls, d / f"base_{int(time.time())}.jpg", aspect)
         set_ad(job_id, i, base_image=str(base.relative_to(root)), thumb=str(base.relative_to(root)))
     set_ad(job_id, i, step="Adding the headline and button", progress=85)
@@ -597,10 +683,11 @@ def _generate(job_id: str, i: int, fresh: bool) -> None:
     d = root / f"ad{i + 1}"
     (d / "shots").mkdir(parents=True, exist_ok=True)
     (d / "footage").mkdir(exist_ok=True)
-    photos = sorted((root / "product").glob("photo_*"))
+    photos = _photos(job_id, i)
     set_ad(job_id, i, status="running", progress=1)
     choice = opts.get("video_model") or config.get("VIDEO_MODEL_CHOICE")
     brief = _ensure_brief(job_id, i)
+    photos = _photos(job_id, i)       # the brief step may have taken reference frames as product photos
     if brief["medium"] == "image":
         return _generate_image(job_id, i, fresh, brief)
     gen.video_spec(choice)            # fail early on a model that is not allowed (Seedance)
@@ -609,7 +696,7 @@ def _generate(job_id: str, i: int, fresh: bool) -> None:
         set_ad(job_id, i, step="Claude is writing the script", progress=5)
         given = "" if (a.get("new_script") or i > 0) else opts.get("script", "")
         earlier = [sc for other in load(job_id)["ads"] for sc in (other.get("scripts") or [])]
-        plan = ai.write_gen_script(opts.get("product", ""), photos, given, earlier, opts, brief).model_dump()
+        plan = ai.write_gen_script(_product(opts, brief), photos, given, earlier, opts, brief).model_dump()
         style = (a.get("plan") or {}).get("captions", {}).get("style") or opts.get("caption_style") or "bold_upper"
         plan["captions"] = {"present": False, "x_pct": 0, "y_pct": 0, "w_pct": 0, "h_pct": 0,
                             "style": style, "highlight_color": "#ff8bc3"}
@@ -632,7 +719,7 @@ def _generate(job_id: str, i: int, fresh: bool) -> None:
         words_file.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
         set_ad(job_id, i, step="Claude is planning the shots", progress=16)
         segs = builder.segments(words, max_len=4.2)
-        planned = {sh["segment"]: sh for sh in ai.plan_shots(segs, opts.get("product", ""), photos, opts, brief).model_dump()["shots"]}
+        planned = {sh["segment"]: sh for sh in ai.plan_shots(segs, _product(opts, brief), photos, opts, brief).model_dump()["shots"]}
         shots = []
         for sg in segs:
             sh = planned.get(sg["i"])
@@ -670,8 +757,7 @@ def _generate(job_id: str, i: int, fresh: bool) -> None:
                                f"${limit:.2f} (Settings: 'Max cost per ad'). Raise the limit and press Re-render.")
         ref_urls = []
         if config.get("IMAGE_PROVIDER") != "gemini":
-            ref_urls = load(job_id).get("product_urls") or [gen.hf_upload(p) for p in photos]
-            update(job_id, lambda j: j.update(product_urls=ref_urls))
+            ref_urls = _photo_urls(job_id, i, photos)
         done = [0]
         anchor: dict = {}       # the first frame that shows the creator: reference for every later shot
 

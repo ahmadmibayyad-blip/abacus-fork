@@ -285,6 +285,7 @@ For every beat return clip_ids: the clip that best illustrates what is being sai
 class Brief(BaseModel):
     """Step 1 of the ad clone system: the STRUCTURE of a reference ad, rebuilt for the seller's product."""
     medium: Literal["video", "image"]
+    product: str               # one line: what the product is and does
     aspect_ratio: Literal["9:16", "1:1", "4:5", "16:9"]
     visual_style: str          # UGC phone footage / studio product shot / cinematic / lifestyle / ...
     lighting: str
@@ -376,6 +377,7 @@ NOW rebuild this as a NEW creative brief for the seller's product. Keep the same
 - Requested medium: {want} (if "auto", use the reference's medium, or video when there is no reference)
 
 Return the brief:
+- product: one line saying what the product is and does (from the seller's description; if there is none, work it out from the reference ad and the photos). Never include the reference advertiser's brand name.
 - medium and aspect_ratio; visual_style; lighting; hook_mechanism; angle; visual_language; target_viewer.
 - structure: the beats of the NEW ad, each as "name (seconds): what happens".
 - creator: ONE original on-camera person, different from anyone in the reference: age, look, hair, and exact clothes, precise enough to repeat in every shot.

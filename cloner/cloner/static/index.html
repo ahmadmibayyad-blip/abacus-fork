@@ -110,6 +110,18 @@ td textarea{min-height:50px}
           <div id="links"></div>
           <button type="button" class="btn small ghost" id="addlink" style="margin-top:8px">＋ Add another link</button>
         </div>
+        <div data-for="library upload">
+          <div class="field"><label>How to clone</label><select name="method" id="method">
+            <option value="new">New footage (recommended): the ad is only the reference. Nothing is blurred, no invented text.</option>
+            <option value="translate">Translate the original video (reuses their footage and covers their captions)</option></select></div>
+          <div id="newfields">
+            <div class="field"><label>Your product photos (1-4, optional but strongly recommended; without them Cloner learns the product from the ad itself)</label><input type="file" name="rphotos" multiple accept="image/*" /></div>
+            <div class="grid2">
+              <div class="field"><label>What is the product? (optional)</label><input type="text" name="rproduct" placeholder="e.g. Seamless high-waist 3D leggings" /></div>
+              <div class="field"><label>Video model (Seedance is never used)</label><select name="rvideomodel"><option value="">Default from Settings</option><option value="hailuo">Hailuo 2.3 (UGC / product ads)</option><option value="kling">Kling 3.0 (people talking)</option><option value="grok">Grok Imagine Video (cheapest)</option></select></div>
+            </div>
+          </div>
+        </div>
         <div class="hidden" data-for="generate">
           <p class="hint" style="margin-top:0">Makes an original ad with all-new footage of your product, so nothing is copied and there is no blurred text. Claude writes the script and a shot for every line, Higgsfield renders each first frame from your product photos and animates it, and Cloner adds the voiceover, captions and end card. Needs a Higgsfield API key (Settings).</p>
           <div class="field"><label>Product photos (1-4; clean shots without text work best)</label><input type="file" name="gfiles" multiple accept="image/*" /></div>
@@ -225,7 +237,7 @@ $$("nav button").forEach(b => b.onclick = () => tab(b.dataset.tab));
 $$("#srcseg button").forEach(b => b.onclick = () => {
   src = b.dataset.src;
   $$("#srcseg button").forEach(x => x.classList.toggle("on", x === b));
-  $$("[data-for]").forEach(el => el.classList.toggle("hidden", el.dataset.for !== src));
+  $$("[data-for]").forEach(el => el.classList.toggle("hidden", !el.dataset.for.split(" ").includes(src)));
   $("#go").textContent = src === "build" ? "Build ad" : src === "generate" ? "Generate ad" : "Clone ads";
 });
 
@@ -272,6 +284,7 @@ function addLink(value = "") {
 $("#addlink").onclick = () => { if ($$("#links .linkrow").length < 10) addLink().focus(); };
 addLink();
 
+$("#method").onchange = e => $("#newfields").classList.toggle("hidden", e.target.value !== "new");
 $("#newform").onsubmit = async e => {
   e.preventDefault();
   const f = e.target, btn = $("#go");
@@ -280,7 +293,22 @@ $("#newform").onsubmit = async e => {
     let job;
     const common = {language: f.language.value, brand: f.brand.value, offer: f.offer.value,
       safe_claims: f.safe_claims.checked, voice_id: f.voice_id.value.trim(), model_id: f.model_id.value.trim()};
-    if (src === "library") {
+    const regen = (src === "library" || src === "upload") && f.method.value === "new";
+    if (regen) {
+      const fd = new FormData();
+      if (src === "library") {
+        const urls = $$("#links input").map(i => i.value.trim()).filter(Boolean);
+        if (!urls.length) throw new Error("Add at least one Ad Library link.");
+        fd.append("urls", JSON.stringify(urls)); fd.append("count", f.count.value);
+      } else {
+        if (!f.files.files.length) throw new Error("Choose at least one file.");
+        [...f.files.files].forEach(x => fd.append("ads", x));
+      }
+      [...f.rphotos.files].forEach(x => fd.append("photos", x));
+      for (const [k, v] of Object.entries({...common, product: f.rproduct.value, video_model: f.rvideomodel.value})) fd.append(k, v);
+      $("#newmsg").textContent = "Uploading…";
+      job = await api("/api/jobs/regen", {method:"POST", body: fd});
+    } else if (src === "library") {
       const urls = $$("#links input").map(i => i.value.trim()).filter(Boolean);
       if (!urls.length) throw new Error("Add at least one Ad Library link.");
       job = await api("/api/jobs", {method:"POST", headers:{"Content-Type":"application/json"},
