@@ -282,15 +282,43 @@ For every beat return clip_ids: the clip that best illustrates what is being sai
 
 # ---------- generate a new ad (new footage from Gemini + Higgsfield) ----------
 
+class Brief(BaseModel):
+    """Step 1 of the ad clone system: the STRUCTURE of a reference ad, rebuilt for the seller's product."""
+    medium: Literal["video", "image"]
+    aspect_ratio: Literal["9:16", "1:1", "4:5", "16:9"]
+    visual_style: str          # UGC phone footage / studio product shot / cinematic / lifestyle / ...
+    lighting: str
+    hook_mechanism: str        # what stops the scroll, as a mechanism (not the reference's words)
+    angle: str                 # the core selling angle
+    structure: List[str]       # beat by beat, each "name (seconds): what happens" for the NEW ad
+    visual_language: str       # camera, pacing, energy, palette
+    target_viewer: str
+    creator: str               # ONE original on-camera person: age, look, hair, exact clothes
+    setting: str               # ONE original location, described so every shot can reuse it
+    style_line: str            # one sentence of style direction appended to every shot prompt
+    layout: str                # image ads: where product and text space sit
+    text_position: Literal["top", "bottom"]
+
+
 class Shot(BaseModel):
     segment: int
     image_prompt: str     # the first frame, as a photo description
-    motion_prompt: str    # what moves in the 3-6 second clip
+    motion_prompt: str    # what moves in the clip
     shows_product: bool
+    has_person: bool      # the creator is visible (hands alone do not count)
 
 
 class ShotList(BaseModel):
     shots: List[Shot]
+
+
+class ImageAd(BaseModel):
+    image_prompt: str
+    headline: str
+    subline: str
+    cta: str
+    ad_copy: AdCopy
+    changes: List[str]
 
 
 def _photo_blocks(photos: list[Path]) -> list:
@@ -301,7 +329,64 @@ def _photo_blocks(photos: list[Path]) -> list:
     return out
 
 
-def write_gen_script(product: str, photos: list[Path], script: str, previous: list[str], opts: dict) -> BuildScript:
+def _brief_text(brief: dict | None) -> str:
+    if not brief:
+        return ""
+    return f"""Creative brief (follow it):
+- Hook mechanism: {brief['hook_mechanism']}
+- Angle: {brief['angle']}
+- Structure: {' | '.join(brief['structure'])}
+- Style: {brief['visual_style']}; {brief['lighting']}; {brief['visual_language']}
+- Viewer: {brief['target_viewer']}
+- On-camera creator (the SAME person in every shot): {brief['creator']}
+- Setting (the SAME place in every shot): {brief['setting']}
+"""
+
+
+def extract_brief(ref_images: list[Path], ref_is_video: bool, transcript: str, src_copy: dict, product: str,
+                  audience: str, platform: str, photos: list[Path], want: str, opts: dict) -> Brief:
+    """Analyse a reference ad (or, without one, pick a proven structure) and rebuild it as a NEW brief."""
+    offer = (opts.get("offer") or "").strip() or "(none given: do not invent one)"
+    content = []
+    if ref_images:
+        content.append({"type": "text", "text": "REFERENCE AD (" + ("frames of a video, in order" if ref_is_video else "a static image ad") + "):"})
+        content += [_img_block(p, "image/png" if p.suffix.lower() == ".png" else "image/jpeg") for p in ref_images[:6]]
+        ref = f"""Analyze this reference ad. Do NOT copy it. Clone its STRUCTURE, not its content. Extract:
+1. FORMAT & MEDIUM: static image or video; aspect ratio; visual style (UGC phone footage / studio product shot / cinematic / lifestyle photo / before-after split / meme-style); lighting and color mood; for an image, the layout (where product, headline and CTA sit).
+2. HOOK (first 1-3 seconds, or the headline/focal point of an image): what stops the scroll. Describe the MECHANISM, not the exact words.
+3. ANGLE: the core selling angle (pain point, desire, curiosity, social proof, FOMO, comparison, transformation, us-vs-them).
+4. STRUCTURE: beat-by-beat flow with rough timing (hook, problem, demo, proof, offer, CTA).
+5. VISUAL LANGUAGE: camera style, pacing, energy, color palette.
+6. TARGET VIEWER: who it speaks to and what they feel at each beat.
+
+Voiceover transcript of the reference (may contain errors): {transcript or "(none)"}
+Reference post copy: {src_copy.get('primary_text', '')} | {src_copy.get('headline', '')} | {src_copy.get('description', '')}
+"""
+    else:
+        ref = "There is no reference ad. Choose a proven direct-response UGC structure (hook, problem, demo, proof, offer, CTA) that fits this product.\n"
+    content.append({"type": "text", "text": "SELLER'S PRODUCT PHOTOS:"})
+    content += _photo_blocks(photos)
+    content.append({"type": "text", "text": f"""{ref}
+NOW rebuild this as a NEW creative brief for the seller's product. Keep the same hook mechanism, angle, structure and format, but with 100% original visuals, wording, scenario and character.
+
+- Product: {product}
+- Audience: {audience or "(decide from the product)"}
+- Offer / CTA: {offer}
+- Platform and length: {platform or "Reels/TikTok, about 20 seconds"}
+- Requested medium: {want} (if "auto", use the reference's medium, or video when there is no reference)
+
+Return the brief:
+- medium and aspect_ratio; visual_style; lighting; hook_mechanism; angle; visual_language; target_viewer.
+- structure: the beats of the NEW ad, each as "name (seconds): what happens".
+- creator: ONE original on-camera person, different from anyone in the reference: age, look, hair, and exact clothes, precise enough to repeat in every shot.
+- setting: ONE original location, precise enough to repeat in every shot.
+- style_line: one sentence of style direction for every shot. For UGC: "Authentic, slightly imperfect, looks filmed on a phone, not polished studio; bright, high-energy." Adjust it to the format you found (for a studio ad: clean studio lighting, slow elegant camera moves, premium feel).
+- layout and text_position: for an image ad, where the product sits and whether the clean empty space for the headline is at the top or the bottom. For video, layout can be "n/a"."""})
+    return _parse(content, Brief, opts)
+
+
+def write_gen_script(product: str, photos: list[Path], script: str, previous: list[str], opts: dict,
+                     brief: dict | None = None) -> BuildScript:
     lang = opts.get("language", "Danish")
     if script.strip():
         task = f"""The seller supplied this script (it may be the script of an ad they liked). Keep its structure and angle, write it natively in {lang}, remove any other brand's name, and fix only what the rules require.
@@ -314,21 +399,25 @@ def write_gen_script(product: str, photos: list[Path], script: str, previous: li
             task += "\nEarlier scripts for this product (write a clearly different hook and angle):\n" + "\n".join(f"<earlier>{p}</earlier>" for p in previous[-4:])
     content = _photo_blocks(photos) + [{"type": "text", "text": f"""The images above are the seller's product photos.
 Seller's notes about the product: {product or "(none)"}
+Audience: {opts.get("audience") or "(decide from the product)"}
+Platform and length: {opts.get("platform") or "Reels/TikTok, about 20 seconds"}
 
+{_brief_text(brief)}
 {task}
 
-Every sentence becomes one 3-5 second video shot, so write 6-9 short spoken sentences of at most 12 words each. Plain text, no stage directions or emojis. Only claim what the photos and notes support.
+Every sentence becomes one video shot, so write short spoken sentences of at most 12 words each: 4-5 sentences for a 15-second ad, 6-9 for a 30-second ad. The first sentence is the hook and must use the brief's hook mechanism in new words. Plain text, no stage directions or emojis. Only claim what the photos and notes support.
 
 Also return: ad_copy for the Meta post in {lang} (primary text, headline, description, button label), end_card_lines (2-4 short lines for the closing offer card, largest first), end_card_cta (short button text), and changes (anything you altered or left out because of the rules; empty if nothing)."""}]
     return _parse(content, BuildScript, opts)
 
 
-def plan_shots(segs: list[dict], product: str, photos: list[Path], opts: dict) -> ShotList:
+def plan_shots(segs: list[dict], product: str, photos: list[Path], opts: dict, brief: dict | None = None) -> ShotList:
     beats = "\n".join(f"{s['i']}: ({s['dur']:.1f}s) {s['text']}" for s in segs)
     content = _photo_blocks(photos) + [{"type": "text", "text": f"""The images above are the seller's product photos. Product notes: {product or "(none)"}
 
 Plan one video shot for every voiceover beat of a vertical 9:16 UGC-style ad. Each shot is made in two steps: an image model renders the first frame from your image_prompt (it also receives the product photos as reference), then a video model animates that frame using your motion_prompt.
 
+{_brief_text(brief)}
 Voiceover beats (index: duration, text):
 {beats}
 
@@ -336,6 +425,26 @@ For every beat return:
 - image_prompt (English, 50-90 words): a realistic smartphone photo that illustrates the line. Say who or what is in frame, the framing, the setting, the light. When the product is in the shot, describe it exactly as it looks in the product photos and write "the product from the reference image". End with: "Vertical 9:16, natural light, authentic UGC look. No text, no captions, no logos, no watermark."
 - motion_prompt (English, 20-40 words): one simple, physically plausible action plus slight handheld camera movement. Nobody speaks to camera. End with "No text, no captions."
 - shows_product: true if the product is visible.
+- has_person: true if the creator's face or body is in frame (hands alone do not count).
+
+Continuity: there is ONE creator and ONE setting for the whole ad. In every image_prompt where a person appears, repeat the creator description and the setting from the brief word for word (same person, same clothes, same room), so the shots cut together as one continuous video. Shot 1 is the hook: an energetic, thumb-stopping first frame.
 
 Rules: the first shot must stop the scroll; a "problem" line shows the problem WITHOUT the product; vary framing between neighbours (close-up, half body, hands, product alone, lifestyle); keep the same product look in every shot; use ordinary-looking adults; no brand names, no on-screen text, no medical or before/after imagery. Return every beat index exactly once."""}]
     return _parse(content, ShotList, opts)
+
+
+def plan_image_ad(brief: dict, product: str, photos: list[Path], opts: dict) -> ImageAd:
+    """Step 2B: a static image ad. The image carries no text; Cloner draws the headline and CTA on top."""
+    lang = opts.get("language", "Danish")
+    content = _photo_blocks(photos) + [{"type": "text", "text": f"""The images above are the seller's product photos. Product notes: {product or "(none)"}
+
+{_brief_text(brief)}
+Layout from the brief: {brief['layout']}. The clean empty space for the headline is at the {brief['text_position']} of the frame.
+
+Write a static image ad:
+- image_prompt (English, 70-110 words): a {brief['visual_style']} of "the product from the reference image" in a NEW original scene that recreates the brief's layout, energy and emotional angle. Original composition, props, model and setting. State the layout, and say: "leave clean, empty, uncluttered space at the {brief['text_position']} third of the frame for a headline". One clean focal point: the product is the hero. Describe the product's real look (colours, shape, material) from the photos.
+- headline in {lang}: at most 6 words, using the hook mechanism.
+- subline in {lang}: at most 9 words (may be empty).
+- cta in {lang}: 2-3 words for a button.
+- ad_copy for the Meta post in {lang}, and changes (anything left out because of the rules)."""}]
+    return _parse(content, ImageAd, opts)

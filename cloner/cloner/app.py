@@ -66,6 +66,10 @@ def post_settings(values: dict) -> dict:
                     raise ValueError
             except ValueError:
                 raise HTTPException(400, f"{k} must be a JSON object, like {{\"aspect_ratio\": \"9:16\"}}.") from None
+    if "seedance" in (vals.get("HF_VIDEO_MODEL") or "").lower():
+        raise HTTPException(400, "Seedance is switched off in Cloner. Use Hailuo 2.3 or Kling 3.0.")
+    if vals.get("VIDEO_MODEL_CHOICE") and vals["VIDEO_MODEL_CHOICE"] not in ("hailuo", "kling", "grok", "custom"):
+        raise HTTPException(400, "Video model must be hailuo, kling, grok or custom.")
     if vals.get("GEN_MAX_USD"):
         try:
             float(vals["GEN_MAX_USD"])
@@ -153,7 +157,10 @@ async def create_generate_job(files: List[UploadFile] = File(...), language: str
                               brand: str = Form(""), offer: str = Form(""), safe_claims: bool = Form(True),
                               voice_id: str = Form(""), model_id: str = Form(""),
                               product: str = Form(""), script: str = Form(""),
-                              caption_style: str = Form("bold_upper"), variations: int = Form(1)) -> dict:
+                              caption_style: str = Form("bold_upper"), variations: int = Form(1),
+                              audience: str = Form(""), platform: str = Form(""), fmt: str = Form("auto"),
+                              video_model: str = Form(""), ref_url: str = Form(""),
+                              reference: Optional[UploadFile] = File(None)) -> dict:
     """New ads with generated footage of the seller's product (no competitor footage)."""
     if language not in jobs.LANGUAGES:
         raise HTTPException(400, "Unsupported language.")
@@ -164,12 +171,29 @@ async def create_generate_job(files: List[UploadFile] = File(...), language: str
         raise HTTPException(400, "Missing keys: " + ", ".join(missing) + " (Settings tab).")
     if not product.strip():
         raise HTTPException(400, "Say what the product is.")
+    ref_url = ref_url.strip()
+    if ref_url:
+        try:
+            sources.classify([ref_url])
+        except sources.SourceError as e:
+            raise HTTPException(400, str(e)) from e
+        if not config.get("APIFY_TOKEN"):
+            raise HTTPException(400, "A reference ad link needs the Apify token (Settings tab). Or upload the ad file.")
+    if video_model and video_model not in ("hailuo", "kling", "grok", "custom"):
+        raise HTTPException(400, "Unknown video model.")
+    try:
+        gen.video_spec(video_model or None)
+    except gen.GenError as e:
+        raise HTTPException(400, str(e)) from e
+    ref_file = (reference.filename or "reference", await reference.read()) if reference is not None and reference.filename else None
     data = [(f.filename or "photo.jpg", await f.read()) for f in files[:4]]
     opts = {"url": "", "urls": [], "count": variations, "language": language, "brand": brand, "offer": offer,
             "safe_claims": safe_claims, "voice_id": voice_id, "model_id": model_id,
             "product": product.strip(), "script": script.strip(),
-            "caption_style": caption_style if caption_style in ("bold_upper", "clean", "none") else "bold_upper"}
-    return jobs.create_generate(opts, data, variations)
+            "caption_style": caption_style if caption_style in ("bold_upper", "clean", "none") else "bold_upper",
+            "audience": audience.strip(), "platform": platform.strip(), "ref_url": ref_url,
+            "format": fmt if fmt in ("auto", "video", "image") else "auto", "video_model": video_model}
+    return jobs.create_generate(opts, data, variations, ref_file)
 
 
 def _job_or_404(job_id: str) -> dict:
@@ -204,6 +228,7 @@ class RerenderIn(BaseModel):
     caption_style: Optional[str] = None   # bold_upper | clean | none
     regen_shots: Optional[List[int]] = None   # generate mode: make these shots again
     shot_prompts: Optional[dict] = None       # generate mode: {shot index: new image prompt}
+    overlay: Optional[dict] = None            # generated image ad: headline, subline, cta, text_position, image_prompt
 
 
 @app.post("/api/jobs/{job_id}/ads/{idx}/rerender")

@@ -140,12 +140,19 @@ def create_build(opts: dict, files: list[tuple[str, bytes]]) -> dict:
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
 
 
-def create_generate(opts: dict, files: list[tuple[str, bytes]], n_ads: int = 1) -> dict:
+def create_generate(opts: dict, files: list[tuple[str, bytes]], n_ads: int = 1,
+                    reference: tuple[str, bytes] | None = None) -> dict:
     """Ads with newly generated footage (Gemini/Higgsfield images, Higgsfield video) of the seller's product."""
     opts["mode"] = "generate"
     job = _new(opts)
     pd = job_dir(job["id"]) / "product"
     pd.mkdir(parents=True)
+    if reference and reference[1]:
+        rd = job_dir(job["id"]) / "reference"
+        rd.mkdir()
+        ext = Path(reference[0]).suffix.lower()
+        if ext in builder.VIDEO_EXT or ext in IMAGE_EXT:
+            (rd / f"source{ext}").write_bytes(reference[1])
     n = 0
     for name, data in files:
         ext = Path(name).suffix.lower()
@@ -194,6 +201,18 @@ def queue_rerender(job_id: str, idx: int, payload: dict) -> None:
             for k in p.get("regen_shots") or []:
                 if 0 <= int(k) < len(a["shots"]):
                     a["shots"][int(k)].update(image=None, clip=None)
+        if a.get("mode") == "generate" and a["kind"] == "image" and a.get("plan"):
+            ov = p.get("overlay") or {}
+            for key in ("headline", "subline", "cta"):
+                if key in ov:
+                    a["plan"][key] = str(ov[key])
+            if ov.get("text_position") in ("top", "bottom"):
+                a["plan"]["text_position"] = ov["text_position"]
+            if ov.get("image_prompt") and ov["image_prompt"].strip() != a["plan"]["image_prompt"]:
+                a["plan"]["image_prompt"] = ov["image_prompt"].strip()
+                a["base_image"] = None
+            if p.get("regen_shots"):
+                a["base_image"] = None
         if a.get("mode") in ("build", "generate") and a.get("plan"):
             a["new_script"] = bool(p.get("new_script"))
             changed = "voiceover" in p and p["voiceover"].strip() != (a["plan"].get("voiceover") or "").strip()
@@ -478,6 +497,97 @@ def _build(job_id: str, i: int, fresh: bool) -> None:
     set_ad(job_id, i, status="done", step="Done", progress=100, output=str(out.relative_to(root)))
 
 
+def _ensure_brief(job_id: str, i: int) -> dict:
+    """Step 1: analyse the reference ad (link or upload, if any) and rebuild its structure as a new brief."""
+    job = load(job_id)
+    if job.get("brief"):
+        return job["brief"]
+    opts, root = job["input"], job_dir(job_id)
+    rd = root / "reference"
+    rd.mkdir(exist_ok=True)
+    src_copy = {"primary_text": "", "headline": "", "description": ""}
+    ref = next(iter(sorted(rd.glob("source.*"))), None)
+    if not ref and opts.get("ref_url"):
+        set_ad(job_id, i, step="Fetching the reference ad", progress=2)
+        link = sources.classify([opts["ref_url"]])[0]
+        if link["type"] == "ad":
+            found = sources.fetch_single_ads([link["id"]], raw_path=rd / "apify.json")
+            ad = found.get(link["id"])
+        else:
+            ad = (sources.fetch_ads(link["url"], 1, raw_path=rd / "apify.json") or [None])[0]
+        if not ad or not ad.get("media_url"):
+            raise sources.SourceError("The reference ad was not found or has no image or video.")
+        src_copy = ad["copy"]
+        ref = sources.download(ad["media_url"], rd / ("source.mp4" if ad["kind"] == "video" else "source.jpg"))
+    images, is_video, transcript = [], False, ""
+    if ref:
+        set_ad(job_id, i, step="Claude is analysing the reference ad", progress=3)
+        if ref.suffix.lower() in builder.VIDEO_EXT:
+            is_video = True
+            info = media.probe(ref)
+            images = media.sample_frames(ref, rd / "frames", n=6)
+            if info["has_audio"]:
+                try:
+                    transcript = voice.transcribe(media.extract_audio(ref, rd / "audio.wav"))["text"]
+                except voice.VoiceError:
+                    transcript = ""        # the frames are enough for the structure
+        else:
+            small = rd / "analysis.jpg"
+            im = Image.open(ref).convert("RGB")
+            im.thumbnail((1092, 1092))
+            im.save(small, quality=90)
+            images = [small]
+    photos = sorted((root / "product").glob("photo_*"))
+    brief = ai.extract_brief(images, is_video, transcript, src_copy, opts.get("product", ""), opts.get("audience", ""),
+                             opts.get("platform", ""), photos, opts.get("format") or "auto", opts).model_dump()
+    if opts.get("format") in ("video", "image"):
+        brief["medium"] = opts["format"]
+    brief["had_reference"] = bool(ref)
+    update(job_id, lambda j: j.update(brief=brief))
+    return brief
+
+
+def _generate_image(job_id: str, i: int, fresh: bool, brief: dict) -> None:
+    """Step 2B: a static image ad. The picture is generated without any text; the headline and
+    button are drawn on top afterwards, so text is always sharp and appears once."""
+    job = load(job_id)
+    a, opts = job["ads"][i], job["input"]
+    root = job_dir(job_id)
+    d = root / f"ad{i + 1}"
+    d.mkdir(exist_ok=True)
+    photos = sorted((root / "product").glob("photo_*"))
+    set_ad(job_id, i, status="running", kind="image", progress=10)
+    if fresh or a.get("new_script") or not a.get("plan"):
+        set_ad(job_id, i, step="Claude is writing the image ad", progress=15)
+        plan = ai.plan_image_ad(brief, opts.get("product", ""), photos, opts).model_dump()
+        plan["text_position"] = brief.get("text_position", "top")
+        set_ad(job_id, i, plan=plan, ad_copy=plan["ad_copy"], changes=plan["changes"], new_script=False,
+               base_image=None, progress=30)
+        a = load(job_id)["ads"][i]
+    plan = a["plan"]
+    base = a.get("base_image") and (root / a["base_image"])
+    if not base or not base.exists():
+        aspect = brief["aspect_ratio"] if brief["aspect_ratio"] in ("1:1", "4:5", "9:16") else "1:1"
+        limit = float(config.get("GEN_MAX_USD") or 0)
+        if config.get("IMAGE_PROVIDER") != "gemini":
+            est = gen.hf_estimate(config.get("HF_IMAGE_MODEL"), dict({"prompt": plan["image_prompt"]}, **gen._json_setting("HF_IMAGE_PARAMS")))
+            set_ad(job_id, i, est_usd=est)
+            if est is not None and limit and est > limit:
+                raise gen.GenError(f"This image would cost about ${est:.2f}, above your limit of ${limit:.2f}.")
+        set_ad(job_id, i, step="Generating the image (no text in it)", progress=45)
+        ref_urls = []
+        if config.get("IMAGE_PROVIDER") != "gemini":
+            ref_urls = load(job_id).get("product_urls") or [gen.hf_upload(p) for p in photos]
+            update(job_id, lambda j: j.update(product_urls=ref_urls))
+        base = gen.image(plan["image_prompt"], photos, ref_urls, d / f"base_{int(time.time())}.jpg", aspect)
+        set_ad(job_id, i, base_image=str(base.relative_to(root)), thumb=str(base.relative_to(root)))
+    set_ad(job_id, i, step="Adding the headline and button", progress=85)
+    out = d / f"ad_{int(time.time())}.jpg"
+    imagetext.overlay_ad_text(base, out, plan.get("headline", ""), plan.get("subline", ""), plan.get("cta", ""),
+                              plan.get("text_position", "top"))
+    set_ad(job_id, i, status="done", step="Done", progress=100, output=str(out.relative_to(root)))
+
+
 def _generate(job_id: str, i: int, fresh: bool) -> None:
     """New ad with generated footage: script -> voice -> one shot per spoken line (image, then video)
     -> montage -> captions and end card. Later runs redo only what changed."""
@@ -488,13 +598,18 @@ def _generate(job_id: str, i: int, fresh: bool) -> None:
     (d / "shots").mkdir(parents=True, exist_ok=True)
     (d / "footage").mkdir(exist_ok=True)
     photos = sorted((root / "product").glob("photo_*"))
-    set_ad(job_id, i, status="running", progress=3)
+    set_ad(job_id, i, status="running", progress=1)
+    choice = opts.get("video_model") or config.get("VIDEO_MODEL_CHOICE")
+    brief = _ensure_brief(job_id, i)
+    if brief["medium"] == "image":
+        return _generate_image(job_id, i, fresh, brief)
+    gen.video_spec(choice)            # fail early on a model that is not allowed (Seedance)
 
     if fresh or a.get("new_script") or not a.get("plan"):
         set_ad(job_id, i, step="Claude is writing the script", progress=5)
         given = "" if (a.get("new_script") or i > 0) else opts.get("script", "")
         earlier = [sc for other in load(job_id)["ads"] for sc in (other.get("scripts") or [])]
-        plan = ai.write_gen_script(opts.get("product", ""), photos, given, earlier, opts).model_dump()
+        plan = ai.write_gen_script(opts.get("product", ""), photos, given, earlier, opts, brief).model_dump()
         style = (a.get("plan") or {}).get("captions", {}).get("style") or opts.get("caption_style") or "bold_upper"
         plan["captions"] = {"present": False, "x_pct": 0, "y_pct": 0, "w_pct": 0, "h_pct": 0,
                             "style": style, "highlight_color": "#ff8bc3"}
@@ -517,7 +632,7 @@ def _generate(job_id: str, i: int, fresh: bool) -> None:
         words_file.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
         set_ad(job_id, i, step="Claude is planning the shots", progress=16)
         segs = builder.segments(words, max_len=4.2)
-        planned = {sh["segment"]: sh for sh in ai.plan_shots(segs, opts.get("product", ""), photos, opts).model_dump()["shots"]}
+        planned = {sh["segment"]: sh for sh in ai.plan_shots(segs, opts.get("product", ""), photos, opts, brief).model_dump()["shots"]}
         shots = []
         for sg in segs:
             sh = planned.get(sg["i"])
@@ -525,6 +640,7 @@ def _generate(job_id: str, i: int, fresh: bool) -> None:
                 raise ai.AIError("Claude did not plan a shot for every line; press Re-render.")
             shots.append({"i": sg["i"], "text": sg["text"], "dur": sg["dur"], "image_prompt": sh["image_prompt"],
                           "motion_prompt": sh["motion_prompt"], "shows_product": sh["shows_product"],
+                          "has_person": sh.get("has_person", False),
                           "image": None, "clip": None})
         set_ad(job_id, i, shots=shots, redo_voice=False, progress=20)
         a = load(job_id)["ads"][i]
@@ -534,21 +650,21 @@ def _generate(job_id: str, i: int, fresh: bool) -> None:
     shots = a["shots"]
     todo = [sh["i"] for sh in shots if not sh.get("clip") or not (root / sh["clip"]).exists()]
 
-    def clip_secs(sh: dict) -> int:
-        return int(min(max(math.ceil(sh["dur"] + 0.5), 3), 10))
+    style_line = brief.get("style_line", "")
 
     if todo:
         # cost check before spending anything
-        per = [gen.hf_estimate(config.get("HF_VIDEO_MODEL"), gen.video_body(shots[k]["motion_prompt"],
-                               "https://example.com/first-frame.jpg", clip_secs(shots[k]))) for k in todo[:1]]
-        est = round(per[0] * len(todo), 2) if per and per[0] is not None else None
+        spec = gen.video_spec(choice)
+        per = gen.hf_estimate(spec["model"], gen.video_body(shots[todo[0]]["motion_prompt"],
+                              "https://example.com/first-frame.jpg", shots[todo[0]]["dur"] + 0.4, choice))
+        est = round(per * len(todo), 2) if per is not None else None
         if est is not None and config.get("IMAGE_PROVIDER") != "gemini":
             img_usd = gen.hf_estimate(config.get("HF_IMAGE_MODEL"), dict({"prompt": shots[todo[0]]["image_prompt"]},
                                       **gen._json_setting("HF_IMAGE_PARAMS")))
             n_img = sum(1 for k in todo if not shots[k].get("image"))
             est = round(est + (img_usd or 0) * n_img, 2)
         limit = float(config.get("GEN_MAX_USD") or 0)
-        set_ad(job_id, i, est_usd=est)
+        set_ad(job_id, i, est_usd=est, video_model=spec["label"])
         if est is not None and limit and est > limit:
             raise gen.GenError(f"The shots for this ad would cost about ${est:.2f}, above your limit of "
                                f"${limit:.2f} (Settings: 'Max cost per ad'). Raise the limit and press Re-render.")
@@ -557,22 +673,44 @@ def _generate(job_id: str, i: int, fresh: bool) -> None:
             ref_urls = load(job_id).get("product_urls") or [gen.hf_upload(p) for p in photos]
             update(job_id, lambda j: j.update(product_urls=ref_urls))
         done = [0]
+        anchor: dict = {}       # the first frame that shows the creator: reference for every later shot
+
+        def make_image(k: int) -> Path:
+            sh = load(job_id)["ads"][i]["shots"][k]
+            img = sh.get("image") and (root / sh["image"])
+            if img and img.exists():
+                return img
+            refs, urls = (list(photos), list(ref_urls)) if sh["shows_product"] else ([], [])
+            prompt = f"{sh['image_prompt']} {style_line}"
+            if sh.get("has_person") and anchor.get("path") and anchor.get("k") != k:
+                refs.append(anchor["path"])
+                if anchor.get("url"):
+                    urls.append(anchor["url"])
+                prompt += (" The person is the SAME person as in the last reference image: same face, hair and "
+                           "clothes, in the same room.")
+            img = gen.image(prompt, refs, urls, d / "shots" / f"s{k:02d}_{int(time.time() * 1000)}.jpg")
+            update(job_id, lambda j: j["ads"][i]["shots"][k].update(image=str(img.relative_to(root))))
+            return img
 
         def make(k: int) -> None:
             sh = load(job_id)["ads"][i]["shots"][k]
-            stamp = int(time.time() * 1000)
-            img = sh.get("image") and (root / sh["image"])
-            if not img or not img.exists():
-                img = gen.image(sh["image_prompt"], photos if sh["shows_product"] else [],
-                                ref_urls if sh["shows_product"] else [], d / "shots" / f"s{k:02d}_{stamp}.jpg")
-                update(job_id, lambda j: j["ads"][i]["shots"][k].update(image=str(img.relative_to(root))))
-            clip = gen.video(sh["motion_prompt"], gen.hf_upload(img), clip_secs(sh), d / "footage" / f"s{k:02d}_{stamp}.mp4")
+            img = make_image(k)
+            clip = gen.video(f"{sh['motion_prompt']} {style_line}", gen.hf_upload(img), sh["dur"] + 0.4,
+                             d / "footage" / f"s{k:02d}_{int(time.time() * 1000)}.mp4", choice)
             done[0] += 1
             def fn(j):
                 j["ads"][i]["shots"][k].update(clip=str(clip.relative_to(root)))
                 j["ads"][i].update(progress=20 + int(40 * done[0] / len(todo)),
                                    step=f"Generating shots ({done[0]} of {len(todo)} done)")
             update(job_id, fn)
+
+        # same person in every shot: make (or reuse) the first frame with the creator before the rest
+        people = [sh["i"] for sh in shots if sh.get("has_person")]
+        if people:
+            set_ad(job_id, i, step="Generating the creator's first frame", progress=20)
+            k0 = people[0]
+            p0 = make_image(k0)
+            anchor.update(k=k0, path=p0, url=gen.hf_upload(p0) if config.get("IMAGE_PROVIDER") != "gemini" else None)
 
         set_ad(job_id, i, step=f"Generating {len(todo)} shots (image, then video)", progress=21)
         with ThreadPoolExecutor(max_workers=3) as pool:

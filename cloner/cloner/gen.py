@@ -164,7 +164,7 @@ def _find_image_b64(obj) -> str | None:
     return None
 
 
-def _gemini_image(prompt: str, refs: list[Path], dest: Path) -> Path:
+def _gemini_image(prompt: str, refs: list[Path], dest: Path, aspect: str = "9:16") -> Path:
     key = config.get("GEMINI_API_KEY").strip()
     if not key:
         raise GenError("Gemini API key is not set (Settings tab). Create one at aistudio.google.com.")
@@ -173,7 +173,7 @@ def _gemini_image(prompt: str, refs: list[Path], dest: Path) -> Path:
         inp.append({"type": "image", "mime_type": mimetypes.guess_type(p.name)[0] or "image/jpeg",
                     "data": base64.b64encode(p.read_bytes()).decode()})
     body = {"model": config.get("GEMINI_IMAGE_MODEL"), "input": inp,
-            "response_format": {"type": "image", "mime_type": "image/jpeg", "aspect_ratio": "9:16", "image_size": "1K"}}
+            "response_format": {"type": "image", "mime_type": "image/jpeg", "aspect_ratio": aspect, "image_size": "1K"}}
     r = _req("POST", GEMINI, "Gemini", headers={"x-goog-api-key": key, "Content-Type": "application/json",
                                                  "Api-Revision": GEMINI_REVISION}, json=body, timeout=300)
     data = _find_image_b64(r.json())
@@ -183,11 +183,13 @@ def _gemini_image(prompt: str, refs: list[Path], dest: Path) -> Path:
     return dest
 
 
-def image(prompt: str, refs: list[Path], ref_urls: list[str], dest: Path) -> Path:
-    """One 9:16 still. `refs` are local product photos, `ref_urls` the same photos on Higgsfield."""
+def image(prompt: str, refs: list[Path], ref_urls: list[str], dest: Path, aspect: str = "9:16") -> Path:
+    """One still without any text. `refs` are local reference photos, `ref_urls` the same on Higgsfield."""
+    prompt = f"{prompt.strip()} {IMAGE_RULES}"
     if config.get("IMAGE_PROVIDER") == "gemini":
-        return _gemini_image(prompt, refs, dest)
+        return _gemini_image(prompt, refs, dest, aspect)
     body = dict({"prompt": prompt}, **_json_setting("HF_IMAGE_PARAMS"))
+    body["aspect_ratio"] = aspect
     if ref_urls:
         body["image_urls"] = ref_urls[:4]
     st = hf_run(config.get("HF_IMAGE_MODEL"), body, timeout_s=600)
@@ -196,13 +198,53 @@ def image(prompt: str, refs: list[Path], ref_urls: list[str], dest: Path) -> Pat
 
 # ---------- video ----------
 
-def video_body(prompt: str, image_url: str, duration: int) -> dict:
-    return dict({"prompt": prompt, "image_url": image_url, "duration": int(duration)}, **_json_setting("HF_VIDEO_PARAMS"))
+# One shot per generation, never one long clip. Seedance is never used.
+VIDEO_PRESETS = {
+    # UGC / product shots. Fixed 768p, follows the first frame's shape. 6 or 10 seconds.
+    "hailuo": {"label": "Hailuo 2.3", "model": "minimax/hailuo-2.3/standard/image-to-video", "params": {}, "durations": [6, 10]},
+    # People talking / more complex motion. Standard tier, 3-15 seconds, native sound off.
+    "kling": {"label": "Kling 3.0", "model": "kling-video/v3.0/std/image-to-video", "params": {"sound": "off"}, "range": (3, 15)},
+    "grok": {"label": "Grok Imagine Video 1.5", "model": "xai/grok-imagine-video/v1.5/reference-to-video",
+             "params": {"resolution": "720p", "aspect_ratio": "9:16"}, "range": (1, 15)},
+}
+
+VIDEO_RULES = ("Do not render any text, captions, subtitles, letters, logos, watermarks or app interface. "
+               "Do not blur, smudge or cover any area. Do not warp, melt or morph the product, packaging, hands or faces. "
+               "Keep exactly the same person, clothes, setting and product look as in the first frame.")
+IMAGE_RULES = ("STRICT: no text, no letters, no numbers, no logos, no watermarks anywhere in the image. "
+               "No blurry patches, smudged areas or covered-up regions. No extra fingers, warped hands, melted packaging "
+               "or distorted faces. The product must look exactly like the product in the reference photos.")
 
 
-def video(prompt: str, image_url: str, duration: int, dest: Path, on_wait=None) -> Path:
-    """Animate a first frame (public URL) into a clip."""
-    st = hf_run(config.get("HF_VIDEO_MODEL"), video_body(prompt, image_url, duration), on_wait=on_wait)
+def video_spec(choice: str | None) -> dict:
+    choice = (choice or config.get("VIDEO_MODEL_CHOICE") or "hailuo").lower()
+    if choice in VIDEO_PRESETS:
+        spec = dict(VIDEO_PRESETS[choice])
+    else:
+        spec = {"label": "Custom", "model": config.get("HF_VIDEO_MODEL"), "params": _json_setting("HF_VIDEO_PARAMS"), "range": (1, 15)}
+    if "seedance" in spec["model"].lower():
+        raise GenError("Seedance is switched off in Cloner. Choose Hailuo 2.3 or Kling 3.0 as the video model.")
+    return spec
+
+
+def fit_seconds(choice: str | None, need: float) -> int:
+    """The shortest clip length the model offers that covers `need` seconds."""
+    spec = video_spec(choice)
+    if spec.get("durations"):
+        return next((d for d in spec["durations"] if d >= need), spec["durations"][-1])
+    lo, hi = spec.get("range", (3, 10))
+    return int(min(max(-(-need // 1), lo), hi))
+
+
+def video_body(prompt: str, image_url: str, need: float, choice: str | None = None) -> dict:
+    spec = video_spec(choice)
+    return dict({"prompt": f"{prompt.strip()} {VIDEO_RULES}", "image_url": image_url,
+                 "duration": fit_seconds(choice, need)}, **spec["params"])
+
+
+def video(prompt: str, image_url: str, need: float, dest: Path, choice: str | None = None, on_wait=None) -> Path:
+    """Animate one first frame (public URL) into one clip."""
+    st = hf_run(video_spec(choice)["model"], video_body(prompt, image_url, need, choice), on_wait=on_wait)
     return _download(_first_url(st, ("video", "videos")), dest)
 
 

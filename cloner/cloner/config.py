@@ -18,7 +18,8 @@ KEYS = ["ANTHROPIC_API_KEY", "ELEVENLABS_API_KEY", "APIFY_TOKEN",
         "ELEVENLABS_VOICE_ID", "ELEVENLABS_MODEL_ID", "CLAUDE_MODEL",
         # "Generate new ad": Higgsfield API (video, optional images) and Gemini (images)
         "HIGGSFIELD_KEY_ID", "HIGGSFIELD_KEY_SECRET", "GEMINI_API_KEY", "IMAGE_PROVIDER", "GEMINI_IMAGE_MODEL",
-        "HF_IMAGE_MODEL", "HF_IMAGE_PARAMS", "HF_VIDEO_MODEL", "HF_VIDEO_PARAMS", "GEN_MAX_USD"]
+        "HF_IMAGE_MODEL", "HF_IMAGE_PARAMS", "HF_VIDEO_MODEL", "HF_VIDEO_PARAMS", "GEN_MAX_USD",
+        "VIDEO_MODEL_CHOICE"]
 SECRET_KEYS = {"ANTHROPIC_API_KEY", "ELEVENLABS_API_KEY", "APIFY_TOKEN",
                "HIGGSFIELD_KEY_ID", "HIGGSFIELD_KEY_SECRET", "GEMINI_API_KEY"}
 
@@ -32,6 +33,7 @@ DEFAULTS = {
     "HF_IMAGE_PARAMS": '{"resolution": "1k", "aspect_ratio": "9:16", "quality": "medium"}',
     "HF_VIDEO_MODEL": "xai/grok-imagine-video/v1.5/reference-to-video",
     "HF_VIDEO_PARAMS": '{"resolution": "720p", "aspect_ratio": "9:16"}',
+    "VIDEO_MODEL_CHOICE": "hailuo",                  # hailuo | kling | grok | custom (HF_VIDEO_MODEL/PARAMS)
     "GEN_MAX_USD": "5",                              # stop before generating an ad that would cost more
 }
 

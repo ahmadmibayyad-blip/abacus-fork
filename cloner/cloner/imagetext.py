@@ -77,3 +77,59 @@ def render(src: Path, dst: Path, blocks: list[dict]) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     im.save(dst, quality=92)
     return dst
+
+
+def overlay_ad_text(src: Path, dst: Path, headline: str, subline: str, cta: str, position: str = "top") -> Path:
+    """Draw the headline, subline and CTA once, clean, on the empty part of a text-free image."""
+    im = Image.open(src).convert("RGB")
+    W, H = im.size
+    d = ImageDraw.Draw(im)
+    top = position != "bottom"
+    zone_h = int(H * 0.30)
+    y0 = int(H * 0.05) if top else H - zone_h - int(H * 0.04)
+    region = np.asarray(im.crop((0, y0, W, y0 + zone_h)), dtype=float)
+    dark_bg = region.mean() < 140
+    ink, shadow = ("#ffffff", "#000000") if dark_bg else ("#111111", "#ffffff")
+
+    def fit(text, weight, max_h, max_w=int(W * 0.86)):
+        size = max_h
+        while size > 12:
+            f = ImageFont.truetype(str(fonts.path(weight)), size)
+            l, t, r, b = d.multiline_textbbox((0, 0), text, font=f, spacing=int(size * 0.1), align="center")
+            if r - l <= max_w and b - t <= max_h * 2.3:
+                return f, r - l, b - t
+            size -= 3
+        f = ImageFont.truetype(str(fonts.path(weight)), 12)
+        l, t, r, b = d.multiline_textbbox((0, 0), text, font=f)
+        return f, r - l, b - t
+
+    def wrap(text, n=18):
+        words, lines, cur = text.split(), [], ""
+        for w in words:
+            if cur and len(cur) + 1 + len(w) > n:
+                lines.append(cur); cur = w
+            else:
+                cur = (cur + " " + w).strip()
+        return "\n".join(lines + [cur]) if cur else ""
+
+    y = y0
+    if headline.strip():
+        text = wrap(headline.strip().upper())
+        f, tw, th = fit(text, "black", int(H * 0.085))
+        for dx, dy in ((2, 2), (-2, -2), (2, -2), (-2, 2)):
+            d.multiline_text((W / 2 + dx, y + dy), text, font=f, fill=shadow, anchor="ma", align="center", spacing=int(f.size * 0.1))
+        d.multiline_text((W / 2, y), text, font=f, fill=ink, anchor="ma", align="center", spacing=int(f.size * 0.1))
+        y += th + int(H * 0.035)
+    if subline.strip():
+        f, tw, th = fit(wrap(subline.strip(), 30), "medium", int(H * 0.04))
+        d.multiline_text((W / 2, y), wrap(subline.strip(), 30), font=f, fill=ink, anchor="ma", align="center")
+        y += th + int(H * 0.035)
+    if cta.strip():
+        f = ImageFont.truetype(str(fonts.path("bold")), int(H * 0.034))
+        l, t, r, b = d.textbbox((0, 0), cta.strip().upper(), font=f)
+        pw, ph = (r - l) + int(W * 0.09), (b - t) + int(H * 0.035)
+        d.rounded_rectangle([W / 2 - pw / 2, y, W / 2 + pw / 2, y + ph], radius=ph // 2, fill="#111111" if not dark_bg else "#ffffff")
+        d.text((W / 2, y + ph / 2), cta.strip().upper(), font=f, fill="#ffffff" if not dark_bg else "#111111", anchor="mm")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    im.save(dst, quality=93)
+    return dst

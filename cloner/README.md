@@ -34,6 +34,16 @@ The fourth mode makes an original ad with all-new footage of your product. Nothi
    - animates each frame with a Higgsfield video model,
    - cuts the shots to the voiceover and adds captions and an end card.
 
+### The ad clone prompt system
+
+Generate new ad follows a fixed two-step system:
+
+- **Step 1, the brief.** Give a reference ad (an Ad Library link or an uploaded video/image) plus your audience and "platform and length". Claude analyses the reference's format, hook mechanism, angle, structure, visual language and target viewer, and rebuilds them as a new brief for your product. It copies the structure, never the content. Without a reference Claude picks a proven structure itself.
+- **Step 2A, video.** One shot per generation, never one long clip. Choose the model: **Hailuo 2.3** (UGC and product ads, default) or **Kling 3.0** (people talking). Seedance is blocked. Every shot prompt carries the strict rules: no rendered text, no warped product, hands or faces, no watermarks or app UI. The first frame that shows the creator is made first and used as the reference for every other shot with a person, so the person, clothes and setting stay the same. Captions and the end card are added afterwards as real text, once.
+- **Step 2B, image.** If the format is an image ad, the picture is generated with zero text and clean empty space, then Cloner draws the headline, second line and button on top. Changing the text redraws it without paying for a new picture.
+
+Only a broken shot needs redoing: tick **Redo** on that shot.
+
 On the job page you can edit a shot's description or tick **Redo** to make that shot again; the other shots and the voiceover are kept. **Another voice take** and **New script, new ad** work as in Build from my clips.
 
 **What it needs (Settings tab)**
